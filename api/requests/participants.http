@@ -1,0 +1,30 @@
+@baseUrl = http://localhost:3001/api
+
+### Create participant
+# @name createParticipant
+POST {{baseUrl}}/participants
+Content-Type: application/json
+
+{
+  "nickname": "hossain"
+}
+
+### Get participant
+# Replace with the ID returned above
+GET {{baseUrl}}/participants/a075bf86-4a32-4195-832e-08129a26ba7b
+
+### Update nickname
+PATCH {{baseUrl}}/participants/a075bf86-4a32-4195-832e-08129a26ba7b
+Content-Type: application/json
+
+{
+  "nickname": "Shakib H"
+}
+
+### Invalid participant
+POST {{baseUrl}}/participants
+Content-Type: application/json
+
+{
+  "nickname": ""
+}

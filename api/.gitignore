@@ -1,5 +1,4 @@
-@'
-# Dependencies
+﻿# Dependencies
 node_modules/
 
 # Build output
@@ -32,4 +31,3 @@ playwright-report/
 # Operating system
 .DS_Store
 Thumbs.db
-'@ | Set-Content -Encoding utf8 .gitignore

@@ -1,0 +1,88 @@
+@baseUrl = http://localhost:3001/api
+
+@boardId = 05353f85-2e70-4fe0-8482-78a8adb433ef
+@participantA = a075bf86-4a32-4195-832e-08129a26ba7b
+@participantB = e471f024-1a21-4284-830e-c6782a1e5852
+
+@circleId = 6bb2f1e0-81df-4a5b-a631-c21c19ba0f11
+@rectangleId = 8a6a12c4-7d31-4e29-a682-1c99e455ad20
+
+### 1. User A creates a circle
+POST {{baseUrl}}/boards/{{boardId}}/elements
+Content-Type: application/json
+
+{
+  "id": "{{circleId}}",
+  "participantId": "{{participantA}}",
+  "type": "circle",
+  "data": {
+    "x": 100,
+    "y": 100,
+    "radius": 50,
+    "stroke": "#6366f1",
+    "fill": "#6366f1",
+    "strokeWidth": 2
+  }
+}
+
+### 2. User A creates a rectangle
+POST {{baseUrl}}/boards/{{boardId}}/elements
+Content-Type: application/json
+
+{
+  "id": "{{rectangleId}}",
+  "participantId": "{{participantA}}",
+  "type": "rectangle",
+  "data": {
+    "x": 200,
+    "y": 200,
+    "width": 150,
+    "height": 100,
+    "stroke": "#ef4444",
+    "fill": "#ef4444",
+    "strokeWidth": 2
+  }
+}
+
+### 3. User B moves the rectangle
+PATCH {{baseUrl}}/boards/{{boardId}}/elements/{{rectangleId}}
+Content-Type: application/json
+
+{
+  "participantId": "{{participantB}}",
+  "revision": 1,
+  "data": {
+    "x": 350,
+    "y": 300,
+    "width": 150,
+    "height": 100,
+    "stroke": "#ef4444",
+    "fill": "#ef4444",
+    "strokeWidth": 2
+  }
+}
+
+### 4. User A presses Undo
+POST {{baseUrl}}/boards/{{boardId}}/history/undo
+Content-Type: application/json
+
+{
+  "participantId": "{{participantA}}"
+}
+
+### 5. Check the drawing objects
+GET {{baseUrl}}/boards/{{boardId}}/elements
+
+### 6. User A presses Redo
+POST {{baseUrl}}/boards/{{boardId}}/history/redo
+Content-Type: application/json
+
+{
+  "participantId": "{{participantA}}"
+}
+
+### 7. Check the drawing objects again
+GET {{baseUrl}}/boards/{{boardId}}/elements
+
+### 8. Check combined history
+GET {{baseUrl}}/boards/{{boardId}}/history?participantId={{participantA}}

@@ -1,0 +1,66 @@
+@baseUrl = http://localhost:3001/api
+
+@boardId = 05353f85-2e70-4fe0-8482-78a8adb433ef
+@participantId = a075bf86-4a32-4195-832e-08129a26ba7b
+@elementId = 11111111-1111-4111-8111-111111111111
+
+### Get all drawing objects
+GET {{baseUrl}}/boards/{{boardId}}/elements
+
+### Create rectangle
+POST {{baseUrl}}/boards/{{boardId}}/elements
+Content-Type: application/json
+
+{
+  "id": "{{elementId}}",
+  "participantId": "{{participantId}}",
+  "type": "rectangle",
+  "data": {
+    "x": 100,
+    "y": 150,
+    "width": 200,
+    "height": 120,
+    "stroke": "#6366f1",
+    "fill": "#6366f1",
+    "strokeWidth": 2
+  }
+}
+
+### Update rectangle (revision 1 -> 2)
+PATCH {{baseUrl}}/boards/{{boardId}}/elements/{{elementId}}
+Content-Type: application/json
+
+{
+  "participantId": "{{participantId}}",
+  "revision": 1,
+  "data": {
+    "x": 200,
+    "y": 180,
+    "width": 200,
+    "height": 120,
+    "stroke": "#6366f1",
+    "fill": "#6366f1",
+    "strokeWidth": 2
+  }
+}
+
+### Try outdated update (should return 409)
+PATCH {{baseUrl}}/boards/{{boardId}}/elements/{{elementId}}
+Content-Type: application/json
+
+{
+  "participantId": "{{participantId}}",
+  "revision": 1,
+  "data": {
+    "x": 500,
+    "y": 500,
+    "width": 200,
+    "height": 120,
+    "stroke": "#ef4444",
+    "fill": "#ef4444",
+    "strokeWidth": 2
+  }
+}
+
+### Delete rectangle (revision is now 2)
+DELETE {{baseUrl}}/boards/{{boardId}}/elements/{{elementId}}?participantId={{participantId}}&revision=2

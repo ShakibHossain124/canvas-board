@@ -1,0 +1,30 @@
+@baseUrl = http://localhost:3001/api
+
+# Replace with an existing participant ID
+@participantId = e471f024-1a21-4284-830e-c6782a1e5852
+
+# Replace with an existing board ID
+@boardId = 05353f85-2e70-4fe0-8482-78a8adb433ef
+
+### Create board
+POST {{baseUrl}}/boards
+Content-Type: application/json
+
+{
+  "name": "My First Board",
+  "participantId": "{{participantId}}"
+}
+
+### Get all boards
+GET {{baseUrl}}/boards
+
+### Get one board
+GET {{baseUrl}}/boards/{{boardId}}
+
+### Join board
+POST {{baseUrl}}/boards/{{boardId}}/join
+Content-Type: application/json
+
+{
+  "participantId": "{{participantId}}"
+}

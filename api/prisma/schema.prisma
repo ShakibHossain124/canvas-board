@@ -7,15 +7,25 @@ datasource db {
   provider = "postgresql"
 }
 
+// ============================================
+// PARTICIPANTS
+// ============================================
+
 model Participant {
   id        String   @id @default(uuid()) @db.Uuid
   nickname  String   @db.VarChar(32)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  createdBoards Board[]       @relation("BoardCreator")
-  memberships   BoardMember[]
+  createdBoards   Board[]        @relation("BoardCreator")
+  memberships     BoardMember[]
+  createdElements BoardElement[] @relation("ElementCreator")
+  actions         BoardAction[]  @relation("ActionActor")
 }
+
+// ============================================
+// BOARDS
+// ============================================
 
 model Board {
   id          String   @id @default(uuid()) @db.Uuid
@@ -24,12 +34,19 @@ model Board {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  creator Participant   @relation("BoardCreator", fields: [createdById], references: [id], onDelete: Restrict)
-  members BoardMember[]
+  creator Participant @relation("BoardCreator", fields: [createdById], references: [id], onDelete: Restrict)
+
+  members  BoardMember[]
+  elements BoardElement[]
+  actions  BoardAction[]
 
   @@index([createdAt])
   @@index([createdById])
 }
+
+// ============================================
+// BOARD MEMBERS
+// ============================================
 
 model BoardMember {
   boardId       String   @db.Uuid
@@ -42,4 +59,78 @@ model BoardMember {
 
   @@id([boardId, participantId])
   @@index([participantId])
+}
+
+// ============================================
+// BOARD ELEMENTS
+// ============================================
+
+model BoardElement {
+  id          String @id @db.Uuid
+  boardId     String @db.Uuid
+  createdById String @db.Uuid
+
+  type String @db.VarChar(20)
+  data Json   @db.JsonB
+
+  revision  Int     @default(1)
+  isDeleted Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  board   Board       @relation(fields: [boardId], references: [id], onDelete: Cascade)
+  creator Participant @relation("ElementCreator", fields: [createdById], references: [id], onDelete: Restrict)
+
+  actions BoardAction[]
+
+  @@index([boardId, createdAt])
+  @@index([createdById])
+  @@index([boardId, isDeleted])
+}
+
+// ============================================
+// BOARD ACTION HISTORY
+// ============================================
+
+model BoardAction {
+  id       String @id @default(uuid()) @db.Uuid
+  sequence Int    @unique @default(autoincrement())
+
+  boardId   String @db.Uuid
+  actorId   String @db.Uuid
+  elementId String @db.Uuid
+
+  type  String @db.VarChar(20)
+  title String @db.VarChar(120)
+
+  beforeData Json? @db.JsonB
+  afterData  Json? @db.JsonB
+
+  beforeDeleted Boolean?
+  afterDeleted  Boolean?
+
+  beforeRevision Int?
+  afterRevision  Int?
+
+  status        String  @default("APPLIED") @db.VarChar(12)
+  redoAvailable Boolean @default(false)
+  undoRevision  Int?
+
+  relatedActionId String? @db.Uuid
+
+  createdAt DateTime @default(now())
+
+  board   Board        @relation(fields: [boardId], references: [id], onDelete: Cascade)
+  actor   Participant  @relation("ActionActor", fields: [actorId], references: [id], onDelete: Restrict)
+  element BoardElement @relation(fields: [elementId], references: [id], onDelete: Cascade)
+
+  relatedAction  BoardAction?  @relation("RelatedActions", fields: [relatedActionId], references: [id], onDelete: SetNull)
+  relatedActions BoardAction[] @relation("RelatedActions")
+
+  @@index([boardId, sequence])
+  @@index([actorId, boardId, sequence])
+  @@index([elementId, sequence])
+  @@index([actorId, status, redoAvailable])
+  @@index([relatedActionId])
 }

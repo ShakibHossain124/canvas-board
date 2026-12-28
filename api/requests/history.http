@@ -1,0 +1,31 @@
+@baseUrl = http://localhost:3001/api
+
+@boardId = REPLACE_WITH_BOARD_ID
+@participantId = REPLACE_WITH_PARTICIPANT_ID
+
+### Get combined board history
+GET {{baseUrl}}/boards/{{boardId}}/history?participantId={{participantId}}
+
+### Undo latest safe action
+POST {{baseUrl}}/boards/{{boardId}}/history/undo
+Content-Type: application/json
+
+{
+  "participantId": "{{participantId}}"
+}
+
+### Redo latest safe action
+POST {{baseUrl}}/boards/{{boardId}}/history/redo
+Content-Type: application/json
+
+{
+  "participantId": "{{participantId}}"
+}
+
+### Try Undo again
+POST {{baseUrl}}/boards/{{boardId}}/history/undo
+Content-Type: application/json
+
+{
+  "participantId": "{{participantId}}"
+}
