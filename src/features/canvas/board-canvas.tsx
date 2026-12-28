@@ -41,6 +41,8 @@ import {
     createBoardElement,
     deleteBoardElement,
     getBoardElements,
+    redoBoardAction,
+    undoBoardAction,
     updateBoardElement,
 } from "@/lib/api";
 
@@ -148,6 +150,15 @@ export default function BoardCanvas({
     const [tool, setTool] = useState<Tool>("select");
     const [color, setColor] = useState("#6366f1");
     const [zoom, setZoom] = useState(1);
+    const [position, setPosition] = useState<Point>({ x: 0, y: 0 });
+    const [isPanning, setIsPanning] = useState(false);
+    const [ctrlPressed, setCtrlPressed] = useState(false);
+
+    const panStart = useRef<{
+        pointer: Point;
+        position: Point;
+    } | null>(null);
+    const historyActionInProgress = useRef(false);
 
     const [selectedId, setSelectedId] = useState<string | null>(null);
     const [drawingId, setDrawingId] = useState<string | null>(null);
@@ -255,6 +266,43 @@ export default function BoardCanvas({
 
         setElements(mapElements(records));
     }, [boardId]);
+
+    // Keyboard shortcuts use the same participant-specific history API
+    // as the visible Undo/Redo buttons in HistoryPanel.
+    const runHistoryAction = useCallback(
+        async (action: "undo" | "redo") => {
+            if (historyActionInProgress.current) return;
+
+            historyActionInProgress.current = true;
+            setSaveStatus("saving");
+            setSaveError("");
+
+            try {
+                if (action === "undo") {
+                    await undoBoardAction(boardId, participantId);
+                } else {
+                    await redoBoardAction(boardId, participantId);
+                }
+
+                await refreshElements();
+                setHistoryRefreshKey((current) => current + 1);
+                setSaveStatus("saved");
+            } catch (error) {
+                setSaveStatus("error");
+                setSaveError(
+                    error instanceof Error
+                        ? error.message
+                        : action === "undo"
+                            ? "Unable to undo this action."
+                            : "Unable to redo this action.",
+                );
+                setHistoryRefreshKey((current) => current + 1);
+            } finally {
+                historyActionInProgress.current = false;
+            }
+        },
+        [boardId, participantId, refreshElements],
+    );
 
     // Measure available canvas area.
     useEffect(() => {
@@ -448,23 +496,32 @@ export default function BoardCanvas({
     const grid = useMemo(() => {
         const gap = 32;
 
-        const columns =
-            Math.ceil(dimensions.width / (gap * zoom)) + 2;
+        // Visible world-coordinate bounds after applying zoom and pan.
+        const left = -position.x / zoom;
+        const top = -position.y / zoom;
+        const right = (dimensions.width - position.x) / zoom;
+        const bottom = (dimensions.height - position.y) / zoom;
 
-        const rows =
-            Math.ceil(dimensions.height / (gap * zoom)) + 2;
+        const startX = Math.floor(left / gap) * gap;
+        const startY = Math.floor(top / gap) * gap;
+        const columns = Math.ceil((right - startX) / gap) + 1;
+        const rows = Math.ceil((bottom - startY) / gap) + 1;
 
         return {
+            left,
+            top,
+            right,
+            bottom,
             columns: Array.from(
                 { length: columns },
-                (_, index) => index * gap,
+                (_, index) => startX + index * gap,
             ),
             rows: Array.from(
                 { length: rows },
-                (_, index) => index * gap,
+                (_, index) => startY + index * gap,
             ),
         };
-    }, [dimensions, zoom]);
+    }, [dimensions, zoom, position]);
 
     // Remote previews temporarily replace matching saved objects and add
     // newly-created objects without changing the persisted elements state.
@@ -665,20 +722,23 @@ export default function BoardCanvas({
         const element = elements.find((item) => item.id === id);
         if (!element) return;
 
-        const position = event.target.position();
+        const elementPosition = event.target.position();
 
-        // Konva's drag operation can capture pointer movement, so Stage's
-        // onMouseMove is not guaranteed to run during an object drag.
-        // Broadcast the cursor here as well as the moving object preview.
+        // Convert the pointer through the current camera transform before
+        // broadcasting world coordinates to collaborators.
         const pointer = event.target.getStage()?.getPointerPosition();
         if (pointer) {
             broadcastCursor({
-                x: pointer.x / zoom,
-                y: pointer.y / zoom,
+                x: (pointer.x - position.x) / zoom,
+                y: (pointer.y - position.y) / zoom,
             });
         }
 
-        broadcastPreview({ ...element, x: position.x, y: position.y });
+        broadcastPreview({
+            ...element,
+            x: elementPosition.x,
+            y: elementPosition.y,
+        });
     }
 
     function handleDragEnd(
@@ -861,28 +921,53 @@ export default function BoardCanvas({
         if (!pointer) return null;
 
         return {
-            x: pointer.x / zoom,
-            y: pointer.y / zoom,
+            x: (pointer.x - position.x) / zoom,
+            y: (pointer.y - position.y) / zoom,
         };
     }
 
-    // Keyboard shortcuts.
+    // Keyboard shortcuts and camera controls.
     useEffect(() => {
-        function handleKeyDown(event: KeyboardEvent) {
-            const target = event.target;
-
-            if (
+        function isTypingTarget(target: EventTarget | null) {
+            return (
                 target instanceof HTMLElement &&
                 (
                     target.isContentEditable ||
                     ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)
                 )
-            ) {
+            );
+        }
+
+        function handleKeyDown(event: KeyboardEvent) {
+            if (isTypingTarget(event.target)) return;
+
+            if (event.key === "Control") {
+                setCtrlPressed(true);
                 return;
+            }
+
+            // Use the same server-backed, participant-specific history
+            // as the Undo/Redo buttons in the HistoryPanel.
+            if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+                const key = event.key.toLowerCase();
+
+                if (key === "z" && !event.shiftKey) {
+                    event.preventDefault();
+                    void runHistoryAction("undo");
+                    return;
+                }
+
+                if (key === "y" || (key === "z" && event.shiftKey)) {
+                    event.preventDefault();
+                    void runHistoryAction("redo");
+                    return;
+                }
             }
 
             if (event.key === "Escape") {
                 setSelectedId(null);
+                setIsPanning(false);
+                panStart.current = null;
                 return;
             }
 
@@ -914,17 +999,36 @@ export default function BoardCanvas({
             }
         }
 
+        function handleKeyUp(event: KeyboardEvent) {
+            if (event.key === "Control") {
+                setCtrlPressed(false);
+                setIsPanning(false);
+                panStart.current = null;
+            }
+        }
+
+        function handleWindowBlur() {
+            setCtrlPressed(false);
+            setIsPanning(false);
+            panStart.current = null;
+        }
+
         window.addEventListener("keydown", handleKeyDown);
+        window.addEventListener("keyup", handleKeyUp);
+        window.addEventListener("blur", handleWindowBlur);
 
         return () => {
             window.removeEventListener("keydown", handleKeyDown);
+            window.removeEventListener("keyup", handleKeyUp);
+            window.removeEventListener("blur", handleWindowBlur);
         };
-    }, [selectedId, removeElement]);
+    }, [selectedId, removeElement, runHistoryAction]);
 
     return (
         <div
             ref={containerRef}
-            className="relative h-full w-full overflow-hidden bg-[#f8fafc]"
+            className={`relative h-full w-full overflow-hidden bg-[#f8fafc] ${isPanning ? "cursor-grabbing" : ctrlPressed ? "cursor-grab" : ""
+                }`}
         >
             {/* Drawing stage */}
             {!loadingElements &&
@@ -936,13 +1040,39 @@ export default function BoardCanvas({
                         height={dimensions.height}
                         scaleX={zoom}
                         scaleY={zoom}
+                        x={position.x}
+                        y={position.y}
                         onMouseDown={(event) => {
                             const stage = event.target.getStage();
+                            if (!stage) return;
 
-                            if (!stage || event.target !== stage) return;
+                            const nativeEvent = event.evt;
+                            const shouldPan =
+                                nativeEvent.button === 1 ||
+                                nativeEvent.ctrlKey ||
+                                ctrlPressed;
+
+                            // Pan takes priority over tools and object selection,
+                            // including when the pointer starts over an object.
+                            if (shouldPan) {
+                                nativeEvent.preventDefault();
+
+                                const pointer = stage.getPointerPosition();
+                                if (!pointer) return;
+
+                                panStart.current = {
+                                    pointer: { x: pointer.x, y: pointer.y },
+                                    position: { ...position },
+                                };
+
+                                setIsPanning(true);
+                                event.cancelBubble = true;
+                                return;
+                            }
+
+                            if (event.target !== stage) return;
 
                             const point = getCanvasPoint(stage);
-
                             if (!point) return;
 
                             if (tool === "select") {
@@ -957,14 +1087,48 @@ export default function BoardCanvas({
                         onMouseMove={(event) => {
                             const stage = event.target.getStage();
                             if (!stage) return;
+
+                            if (panStart.current) {
+                                const pointer = stage.getPointerPosition();
+                                if (!pointer) return;
+
+                                setPosition({
+                                    x:
+                                        panStart.current.position.x +
+                                        pointer.x -
+                                        panStart.current.pointer.x,
+                                    y:
+                                        panStart.current.position.y +
+                                        pointer.y -
+                                        panStart.current.pointer.y,
+                                });
+                                return;
+                            }
+
                             const point = getCanvasPoint(stage);
                             if (!point) return;
+
                             broadcastCursor(point);
                             if (drawingId) continueDrawing(point);
                         }}
-                        onMouseUp={finishDrawing}
+                        onMouseUp={() => {
+                            if (panStart.current) {
+                                panStart.current = null;
+                                setIsPanning(false);
+                                return;
+                            }
+
+                            finishDrawing();
+                        }}
                         onMouseLeave={() => {
                             broadcastCursor({ x: 0, y: 0 }, false);
+
+                            if (panStart.current) {
+                                panStart.current = null;
+                                setIsPanning(false);
+                                return;
+                            }
+
                             finishDrawing();
                         }}
                         onTouchStart={(event) => {
@@ -1001,10 +1165,10 @@ export default function BoardCanvas({
                         {/* Grid */}
                         <Layer listening={false}>
                             <Rect
-                                x={0}
-                                y={0}
-                                width={dimensions.width / zoom}
-                                height={dimensions.height / zoom}
+                                x={grid.left}
+                                y={grid.top}
+                                width={grid.right - grid.left}
+                                height={grid.bottom - grid.top}
                                 fill="#f8fafc"
                             />
 
@@ -1013,9 +1177,9 @@ export default function BoardCanvas({
                                     key={`grid-x-${x}`}
                                     points={[
                                         x,
-                                        0,
+                                        grid.top,
                                         x,
-                                        dimensions.height / zoom,
+                                        grid.bottom,
                                     ]}
                                     stroke="#e8edf4"
                                     strokeWidth={1 / zoom}
@@ -1026,9 +1190,9 @@ export default function BoardCanvas({
                                 <Line
                                     key={`grid-y-${y}`}
                                     points={[
-                                        0,
+                                        grid.left,
                                         y,
-                                        dimensions.width / zoom,
+                                        grid.right,
                                         y,
                                     ]}
                                     stroke="#e8edf4"
@@ -1052,7 +1216,11 @@ export default function BoardCanvas({
                                     strokeWidth: selected
                                         ? element.strokeWidth + 1
                                         : element.strokeWidth,
-                                    draggable: tool === "select" && !remotePreview,
+                                    draggable:
+                                        tool === "select" &&
+                                        !remotePreview &&
+                                        !ctrlPressed &&
+                                        !isPanning,
                                     listening: !remotePreview,
                                     onClick: (event: {
                                         cancelBubble: boolean;
@@ -1196,8 +1364,8 @@ export default function BoardCanvas({
                 </div>
             )}
 
-            {/* Drawing toolbar */}
-            <aside className="absolute left-4 top-1/2 z-10 flex -translate-y-1/2 flex-col gap-1 rounded-2xl border border-slate-200 bg-white p-2 shadow-lg shadow-slate-300/30">
+            {/* Drawing toolbar: vertical on desktop, horizontal on mobile */}
+            <aside className="absolute bottom-3 left-1/2 z-20 flex -translate-x-1/2 flex-row gap-1 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-lg shadow-slate-300/30 sm:bottom-auto sm:left-4 sm:top-1/2 sm:translate-x-0 sm:-translate-y-1/2 sm:flex-col sm:p-2">
                 {TOOLS.map((item) => {
                     const Icon = item.icon;
                     const active = tool === item.id;
@@ -1212,7 +1380,7 @@ export default function BoardCanvas({
                             title={`${item.label} (${item.shortcut})`}
                             aria-label={item.label}
                             aria-pressed={active}
-                            className={`grid h-10 w-10 place-items-center rounded-xl transition ${active
+                            className={`grid h-9 w-9 place-items-center rounded-xl transition sm:h-10 sm:w-10 ${active
                                 ? "bg-indigo-600 text-white shadow-md shadow-indigo-200"
                                 : "text-slate-500 hover:bg-slate-100 hover:text-slate-900"
                                 }`}
@@ -1223,15 +1391,15 @@ export default function BoardCanvas({
                 })}
             </aside>
 
-            {/* Colors */}
-            <div className="absolute left-1/2 top-5 z-10 flex -translate-x-1/2 items-center gap-2 rounded-2xl border border-slate-200 bg-white px-3 py-2.5 shadow-lg shadow-slate-300/30">
+            {/* Color palette: horizontally scrollable on narrow screens */}
+            <div className="absolute left-3 right-3 top-3 z-10 flex items-center justify-center gap-2 overflow-x-auto rounded-2xl border border-slate-200 bg-white px-3 py-2 shadow-lg shadow-slate-300/30 sm:left-1/2 sm:right-auto sm:top-5 sm:w-max sm:-translate-x-1/2 sm:gap-2.5 sm:px-3 sm:py-2.5">
                 {COLORS.map((item) => (
                     <button
                         key={item}
                         onClick={() => setColor(item)}
                         title={item}
                         aria-label={`Choose ${item}`}
-                        className={`h-5 w-5 rounded-full transition ${color === item
+                        className={`h-4 w-4 shrink-0 rounded-full transition sm:h-5 sm:w-5 ${color === item
                             ? "ring-2 ring-indigo-500 ring-offset-2"
                             : "hover:scale-110"
                             }`}
@@ -1241,9 +1409,9 @@ export default function BoardCanvas({
             </div>
 
             {/* Connection and save status */}
-            <div className="absolute right-4 top-5 z-10 flex flex-col items-end gap-2">
+            <div className="absolute right-3 top-[54px] z-10 flex max-w-[calc(100%-24px)] flex-col items-end gap-1.5 sm:right-4 sm:top-5 sm:gap-2">
                 {participants.length > 0 && (
-                    <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white/95 px-3 py-2 shadow-sm backdrop-blur">
+                    <div className="flex items-center gap-2 whitespace-nowrap rounded-xl border border-slate-200 bg-white/95 px-2.5 py-1.5 shadow-sm backdrop-blur sm:px-3 sm:py-2">
                         <div className="flex -space-x-2">
                             {participants.slice(0, 5).map((person) => (
                                 <div
@@ -1262,7 +1430,7 @@ export default function BoardCanvas({
                     </div>
                 )}
                 <div className="flex items-center gap-2">
-                    <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white/95 px-3 py-2 shadow-sm backdrop-blur">
+                    <div className="flex items-center gap-2 whitespace-nowrap rounded-xl border border-slate-200 bg-white/95 px-2.5 py-1.5 shadow-sm backdrop-blur sm:px-3 sm:py-2">
                         <span
                             className={`h-2 w-2 rounded-full ${realtimeStatus === "connected"
                                 ? "bg-emerald-500"
@@ -1281,7 +1449,7 @@ export default function BoardCanvas({
                         </span>
                     </div>
 
-                    <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white/95 px-3 py-2 shadow-sm backdrop-blur">
+                    <div className="flex items-center gap-2 whitespace-nowrap rounded-xl border border-slate-200 bg-white/95 px-2.5 py-1.5 shadow-sm backdrop-blur sm:px-3 sm:py-2">
                         {saveStatus === "saving" || saveStatus === "loading" ? (
                             <LoaderCircle
                                 size={14}
@@ -1306,43 +1474,51 @@ export default function BoardCanvas({
                 </div>
 
                 {saveError && (
-                    <div className="max-w-64 rounded-lg border border-red-200 bg-white p-2 text-xs text-red-600 shadow-lg">
+                    <div
+                        role="alert"
+                        className="max-w-[min(280px,calc(100vw-24px))] rounded-lg border border-red-200 bg-white px-3 py-2 text-xs leading-5 text-red-700 shadow-lg"
+                    >
                         {saveError}
                     </div>
                 )}
             </div>
 
-            {/* Tool information */}
-            <div className="absolute bottom-5 left-4 z-10 rounded-xl border border-slate-200 bg-white/95 px-3 py-2 shadow-sm backdrop-blur">
+            {/* Tool information: hidden on mobile to keep the drawing area clear */}
+            <div className="absolute bottom-5 left-4 z-10 hidden rounded-xl border border-slate-200 bg-white/95 px-3 py-2 shadow-sm backdrop-blur sm:block">
                 <p className="text-xs font-semibold text-slate-700">
                     {TOOLS.find((item) => item.id === tool)?.label}
                 </p>
 
                 <p className="mt-0.5 text-[10px] text-slate-400">
-                    {tool === "select"
-                        ? "Click and drag to move objects"
-                        : tool === "eraser"
-                            ? "Click an object to erase it"
-                            : tool === "text"
-                                ? "Click anywhere to add text"
-                                : "Click and drag to draw"}
+                    {ctrlPressed
+                        ? "Drag to pan the canvas"
+                        : tool === "select"
+                            ? "Click and drag to move objects"
+                            : tool === "eraser"
+                                ? "Click an object to erase it"
+                                : tool === "text"
+                                    ? "Click anywhere to add text"
+                                    : "Click and drag to draw"}
+                </p>
+                <p className="mt-1 text-[9px] text-slate-400">
+                    Ctrl + drag to pan · Ctrl + Z undo · Ctrl + Y redo
                 </p>
             </div>
 
             {/* Object count */}
-            <div className="absolute bottom-5 left-1/2 z-10 hidden -translate-x-1/2 rounded-xl border border-slate-200 bg-white/95 px-3 py-2 text-[11px] text-slate-500 shadow-sm sm:block">
+            <div className="absolute bottom-[66px] left-1/2 z-10 hidden -translate-x-1/2 rounded-xl border border-slate-200 bg-white/95 px-3 py-2 text-[11px] text-slate-500 shadow-sm sm:bottom-5 sm:block">
                 {elements.length} {elements.length === 1 ? "object" : "objects"}
             </div>
 
             {/* Zoom */}
-            <div className="absolute bottom-5 right-4 z-10 flex items-center gap-1 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg shadow-slate-300/30">
+            <div className="absolute bottom-[66px] right-3 z-10 flex items-center gap-0.5 rounded-xl border border-slate-200 bg-white p-1 shadow-lg shadow-slate-300/30 sm:bottom-5 sm:right-4 sm:gap-1 sm:p-1.5">
                 <button
                     onClick={() =>
                         setZoom((current) => Math.max(0.4, current - 0.1))
                     }
                     disabled={zoom <= 0.4}
                     title="Zoom out"
-                    className="grid h-8 w-8 place-items-center rounded-lg text-slate-600 transition hover:bg-slate-100 disabled:opacity-30"
+                    className="grid h-7 w-7 place-items-center rounded-lg text-slate-600 transition hover:bg-slate-100 disabled:opacity-30 sm:h-8 sm:w-8"
                 >
                     <ZoomOut size={17} />
                 </button>
@@ -1350,7 +1526,7 @@ export default function BoardCanvas({
                 <button
                     onClick={() => setZoom(1)}
                     title="Reset zoom"
-                    className="min-w-12 px-1 text-center text-xs font-semibold text-slate-600"
+                    className="min-w-10 px-1 text-center text-[11px] font-semibold text-slate-600 sm:min-w-12 sm:text-xs"
                 >
                     {Math.round(zoom * 100)}%
                 </button>
@@ -1361,7 +1537,7 @@ export default function BoardCanvas({
                     }
                     disabled={zoom >= 2.5}
                     title="Zoom in"
-                    className="grid h-8 w-8 place-items-center rounded-lg text-slate-600 transition hover:bg-slate-100 disabled:opacity-30"
+                    className="grid h-7 w-7 place-items-center rounded-lg text-slate-600 transition hover:bg-slate-100 disabled:opacity-30 sm:h-8 sm:w-8"
                 >
                     <ZoomIn size={17} />
                 </button>
@@ -1371,10 +1547,11 @@ export default function BoardCanvas({
                 <button
                     onClick={() => {
                         setZoom(1);
+                        setPosition({ x: 0, y: 0 });
                         setSelectedId(null);
                     }}
                     title="Reset view"
-                    className="grid h-8 w-8 place-items-center rounded-lg text-slate-600 transition hover:bg-slate-100"
+                    className="grid h-7 w-7 place-items-center rounded-lg text-slate-600 transition hover:bg-slate-100 sm:h-8 sm:w-8"
                 >
                     <Maximize2 size={16} />
                 </button>

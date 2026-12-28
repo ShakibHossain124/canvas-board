@@ -154,13 +154,13 @@ export default function HistoryPanel({
 
     return (
         <>
-            {/* History toggle and Undo/Redo toolbar */}
-            <div className="absolute right-4 top-[68px] z-20 flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg shadow-slate-300/30">
+            {/* History controls: directly below the save warning on desktop, bottom-left on mobile */}
+            <div className="absolute bottom-[66px] left-3 z-30 flex items-center gap-1 rounded-xl border border-slate-200 bg-white p-1 shadow-lg shadow-slate-300/30 sm:bottom-auto sm:left-auto sm:right-4 sm:top-[112px] sm:gap-1.5 sm:p-1.5">
                 <button
                     onClick={() => void handleUndo()}
                     disabled={!canUndo || busy}
                     title="Undo your last safe action"
-                    className="grid h-9 w-9 place-items-center rounded-lg text-slate-600 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-30"
+                    className="grid h-8 w-8 place-items-center rounded-lg text-slate-600 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-30 sm:h-9 sm:w-9"
                 >
                     {busy ? (
                         <LoaderCircle size={17} className="animate-spin" />
@@ -173,7 +173,7 @@ export default function HistoryPanel({
                     onClick={() => void handleRedo()}
                     disabled={!canRedo || busy}
                     title="Redo your last undone action"
-                    className="grid h-9 w-9 place-items-center rounded-lg text-slate-600 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-30"
+                    className="grid h-8 w-8 place-items-center rounded-lg text-slate-600 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-30 sm:h-9 sm:w-9"
                 >
                     <Redo2 size={18} />
                 </button>
@@ -185,9 +185,9 @@ export default function HistoryPanel({
                     title="Activity history"
                     aria-label="Activity history"
                     aria-expanded={open}
-                    className={`flex h-9 items-center gap-2 rounded-lg px-3 text-xs font-semibold transition ${open
-                            ? "bg-indigo-600 text-white"
-                            : "text-slate-600 hover:bg-slate-100"
+                    className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition sm:h-9 sm:gap-2 sm:px-3 ${open
+                        ? "bg-indigo-600 text-white"
+                        : "text-slate-600 hover:bg-slate-100"
                         }`}
                 >
                     <History size={17} />
@@ -195,11 +195,11 @@ export default function HistoryPanel({
                 </button>
             </div>
 
-            {/* History panel */}
+            {/* History panel stays clear of the canvas controls on every screen size */}
             {open && (
-                <section className="absolute bottom-4 right-4 top-[122px] z-30 flex w-[min(360px,calc(100%-32px))] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl shadow-slate-900/10">
+                <section className="absolute bottom-[112px] left-3 right-3 z-40 flex max-h-[min(55vh,420px)] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl shadow-slate-900/10 sm:bottom-4 sm:left-auto sm:right-4 sm:top-[164px] sm:max-h-none sm:w-[min(360px,calc(100%-32px))]">
                     {/* Header */}
-                    <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
+                    <div className="flex shrink-0 items-center justify-between border-b border-slate-100 px-4 py-3 sm:px-5 sm:py-4">
                         <div>
                             <div className="flex items-center gap-2">
                                 <Activity size={18} className="text-indigo-600" />
@@ -237,7 +237,7 @@ export default function HistoryPanel({
 
                     {/* Error */}
                     {error && (
-                        <div className="mx-4 mt-3 flex items-start gap-2 rounded-lg border border-red-100 bg-red-50 p-3">
+                        <div role="alert" className="mx-3 mt-3 flex shrink-0 items-start gap-2 rounded-lg border border-red-100 bg-red-50 p-3 sm:mx-4">
                             <AlertCircle
                                 size={15}
                                 className="mt-0.5 shrink-0 text-red-500"
@@ -349,8 +349,8 @@ export default function HistoryPanel({
                                                     {DRAWING_ACTIONS.includes(action.type) && (
                                                         <span
                                                             className={`text-[10px] ${action.status === "UNDONE"
-                                                                    ? "text-amber-600"
-                                                                    : "text-emerald-600"
+                                                                ? "text-amber-600"
+                                                                : "text-emerald-600"
                                                                 }`}
                                                         >
                                                             {action.status === "UNDONE"
@@ -370,7 +370,7 @@ export default function HistoryPanel({
                     </div>
 
                     {/* Footer */}
-                    <div className="border-t border-slate-100 bg-slate-50/70 px-5 py-3">
+                    <div className="shrink-0 border-t border-slate-100 bg-slate-50/70 px-4 py-3 sm:px-5">
                         <div className="flex items-center justify-between">
                             <p className="text-[11px] text-slate-400">
                                 {actions.length} recorded{" "}

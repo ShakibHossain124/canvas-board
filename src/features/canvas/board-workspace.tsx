@@ -140,9 +140,15 @@ export default function BoardWorkspace() {
                         <ArrowLeft size={19} />
                     </button>
 
-                    <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-indigo-600 text-white">
+                    <button
+                        type="button"
+                        onClick={() => router.push("/")}
+                        title="Back to dashboard"
+                        aria-label="Back to dashboard"
+                        className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-indigo-600 text-white transition hover:bg-indigo-700"
+                    >
                         <Shapes size={19} />
-                    </div>
+                    </button>
 
                     <div className="min-w-0">
                         <h1 className="truncate text-sm font-bold text-slate-900">
