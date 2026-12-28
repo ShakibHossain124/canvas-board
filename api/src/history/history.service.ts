@@ -6,17 +6,21 @@ import {
 } from '@nestjs/common';
 
 import { PrismaService } from '../prisma/prisma.service.js';
+import { RealtimeGateway } from '../realtime/realtime.gateway.js';
+
 import type { Prisma } from '../generated/prisma/client.js';
 
 import { HistoryActionDto } from './dto/history-action.dto.js';
 
-const DRAWING_ACTIONS = ['CREATE', 'UPDATE', 'DELETE'];
+const DRAWING_ACTIONS = ['CREATE', 'UPDATE', 'DELETE'] as const;
 
 @Injectable()
 export class HistoryService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly realtime: RealtimeGateway,
+  ) {}
 
-  // Verify that the board exists.
   private async ensureBoard(boardId: string) {
     const board = await this.prisma.board.findUnique({
       where: { id: boardId },
@@ -28,7 +32,6 @@ export class HistoryService {
     }
   }
 
-  // Verify participant membership.
   private async ensureMembership(boardId: string, participantId: string) {
     const membership = await this.prisma.boardMember.findUnique({
       where: {
@@ -45,11 +48,8 @@ export class HistoryService {
   }
 
   /**
-   * Detect whether a later, currently applied drawing operation
-   * affects the same element.
-   *
-   * Operations on different elements never block each other.
-   * Undone operations do not block Undo/Redo.
+   * Checks whether a later, applied drawing action
+   * has modified the same element.
    */
   private async hasLaterAppliedDrawingAction(
     tx: Prisma.TransactionClient,
@@ -65,7 +65,7 @@ export class HistoryService {
           gt: sequence,
         },
         type: {
-          in: DRAWING_ACTIONS,
+          in: [...DRAWING_ACTIONS],
         },
         status: 'APPLIED',
       },
@@ -77,7 +77,7 @@ export class HistoryService {
     return laterAction !== null;
   }
 
-  // Return the combined activity history for a board.
+  // Get combined board activity.
   async findAll(boardId: string, participantId: string) {
     await this.ensureBoard(boardId);
     await this.ensureMembership(boardId, participantId);
@@ -97,6 +97,7 @@ export class HistoryService {
         type: true,
         title: true,
         status: true,
+        redoAvailable: true,
         relatedActionId: true,
         createdAt: true,
         actor: {
@@ -104,30 +105,23 @@ export class HistoryService {
             nickname: true,
           },
         },
-        redoAvailable: true,
       },
     });
   }
 
-  /**
-   * Undo the most recent safe drawing action belonging
-   * to the requesting participant.
-   *
-   * If another participant has subsequently modified the
-   * same element, skip that action and inspect older ones.
-   */
+  // Undo the most recent safe action belonging to this participant.
   async undo(boardId: string, dto: HistoryActionDto) {
     await this.ensureBoard(boardId);
     await this.ensureMembership(boardId, dto.participantId);
 
-    return this.prisma.$transaction(
+    const result = await this.prisma.$transaction(
       async (tx) => {
         const candidates = await tx.boardAction.findMany({
           where: {
             boardId,
             actorId: dto.participantId,
             type: {
-              in: DRAWING_ACTIONS,
+              in: [...DRAWING_ACTIONS],
             },
             status: 'APPLIED',
           },
@@ -137,8 +131,6 @@ export class HistoryService {
         });
 
         for (const action of candidates) {
-          // Skip an action if a later applied operation
-          // has affected the same drawing element.
           const blocked = await this.hasLaterAppliedDrawingAction(
             tx,
             boardId,
@@ -146,6 +138,7 @@ export class HistoryService {
             action.sequence,
           );
 
+          // Skip actions modified by another applied operation.
           if (blocked) continue;
 
           const element = await tx.boardElement.findFirst({
@@ -157,17 +150,15 @@ export class HistoryService {
 
           if (!element) continue;
 
-          // CREATE has no previous JSON value.
-          // We preserve its data and mark it as deleted instead.
           const targetData =
-            action.beforeData === null
+            action.beforeData == null
               ? (element.data as Prisma.InputJsonValue)
               : (action.beforeData as Prisma.InputJsonValue);
 
           const targetDeleted =
             action.beforeDeleted ?? action.type === 'CREATE';
 
-          // Claim the original action.
+          // Claim the action so it cannot be undone twice.
           const claimed = await tx.boardAction.updateMany({
             where: {
               id: action.id,
@@ -182,7 +173,7 @@ export class HistoryService {
           if (claimed.count === 0) continue;
 
           // Restore the previous element state.
-          const result = await tx.boardElement.updateMany({
+          const updatedCount = await tx.boardElement.updateMany({
             where: {
               id: element.id,
               boardId,
@@ -197,19 +188,16 @@ export class HistoryService {
             },
           });
 
-          if (result.count === 0) {
+          if (updatedCount.count === 0) {
             throw new ConflictException(
               'The drawing changed while undoing. Please retry.',
             );
           }
 
           const updated = await tx.boardElement.findUniqueOrThrow({
-            where: {
-              id: element.id,
-            },
+            where: { id: element.id },
           });
 
-          // Record the revision resulting from Undo.
           await tx.boardAction.update({
             where: {
               id: action.id,
@@ -219,7 +207,6 @@ export class HistoryService {
             },
           });
 
-          // Record Undo as a separate permanent history event.
           const undoEvent = await tx.boardAction.create({
             data: {
               boardId,
@@ -255,19 +242,24 @@ export class HistoryService {
         isolationLevel: 'Serializable',
       },
     );
+
+    // Notify collaborators only after the transaction commits.
+    this.realtime.broadcastBoardChanged(
+      boardId,
+      dto.participantId,
+      'history:undo',
+    );
+
+    return result;
   }
 
-  /**
-   * Redo the most recently undone safe action belonging
-   * to the requesting participant.
-   */
+  // Redo the most recently undone safe action belonging to this participant.
   async redo(boardId: string, dto: HistoryActionDto) {
     await this.ensureBoard(boardId);
     await this.ensureMembership(boardId, dto.participantId);
 
-    return this.prisma.$transaction(
+    const result = await this.prisma.$transaction(
       async (tx) => {
-        // Undo events are ordered newest first.
         const undoEvents = await tx.boardAction.findMany({
           where: {
             boardId,
@@ -297,9 +289,6 @@ export class HistoryService {
             continue;
           }
 
-          // Compare against the original operation sequence.
-          // This prevents restoring an outdated state over
-          // a later applied operation on the same element.
           const blocked = await this.hasLaterAppliedDrawingAction(
             tx,
             boardId,
@@ -319,13 +308,13 @@ export class HistoryService {
           if (!element) continue;
 
           const targetData =
-            action.afterData === null
+            action.afterData == null
               ? (element.data as Prisma.InputJsonValue)
               : (action.afterData as Prisma.InputJsonValue);
 
           const targetDeleted = action.afterDeleted ?? false;
 
-          // Claim the redo operation.
+          // Claim this Redo operation.
           const claimed = await tx.boardAction.updateMany({
             where: {
               id: action.id,
@@ -341,8 +330,7 @@ export class HistoryService {
 
           if (claimed.count === 0) continue;
 
-          // Restore the original operation's after-state.
-          const result = await tx.boardElement.updateMany({
+          const updatedCount = await tx.boardElement.updateMany({
             where: {
               id: element.id,
               boardId,
@@ -357,19 +345,16 @@ export class HistoryService {
             },
           });
 
-          if (result.count === 0) {
+          if (updatedCount.count === 0) {
             throw new ConflictException(
               'The drawing changed while redoing. Please retry.',
             );
           }
 
           const updated = await tx.boardElement.findUniqueOrThrow({
-            where: {
-              id: element.id,
-            },
+            where: { id: element.id },
           });
 
-          // Update the revision stored on the original action.
           await tx.boardAction.update({
             where: {
               id: action.id,
@@ -379,7 +364,6 @@ export class HistoryService {
             },
           });
 
-          // Record Redo as its own permanent history event.
           const redoEvent = await tx.boardAction.create({
             data: {
               boardId,
@@ -415,5 +399,14 @@ export class HistoryService {
         isolationLevel: 'Serializable',
       },
     );
+
+    // Notify collaborators only after the transaction commits.
+    this.realtime.broadcastBoardChanged(
+      boardId,
+      dto.participantId,
+      'history:redo',
+    );
+
+    return result;
   }
 }

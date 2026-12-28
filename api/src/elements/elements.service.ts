@@ -7,13 +7,17 @@ import {
 
 import { Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { RealtimeGateway } from '../realtime/realtime.gateway.js';
 
 import { CreateElementDto } from './dto/create-element.dto.js';
 import { UpdateElementDto } from './dto/update-element.dto.js';
 
 @Injectable()
 export class ElementsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly realtime: RealtimeGateway,
+  ) {}
 
   private getElementName(type: string) {
     const names: Record<string, string> = {
@@ -44,7 +48,7 @@ export class ElementsService {
     return `Edit ${name}`;
   }
 
-  // Verify board membership before modifying anything.
+  // Verify that the participant has joined the board.
   private async ensureMembership(boardId: string, participantId: string) {
     const membership = await this.prisma.boardMember.findUnique({
       where: {
@@ -62,8 +66,8 @@ export class ElementsService {
     }
   }
 
-  // Clear the participant's previous redo history
-  // when they perform a new drawing operation.
+  // Clear the participant's old Redo history
+  // after they perform a new drawing operation.
   private async clearRedoStack(
     tx: Prisma.TransactionClient,
     boardId: string,
@@ -85,7 +89,7 @@ export class ElementsService {
     });
   }
 
-  // Return only active drawing objects.
+  // Load active drawing objects.
   async findAll(boardId: string) {
     const board = await this.prisma.board.findUnique({
       where: { id: boardId },
@@ -107,13 +111,15 @@ export class ElementsService {
     });
   }
 
-  // Create an element and record its CREATE action.
+  // Create a drawing object.
   async create(boardId: string, dto: CreateElementDto) {
     await this.ensureMembership(boardId, dto.participantId);
 
+    let element;
+
     try {
-      return await this.prisma.$transaction(async (tx) => {
-        const element = await tx.boardElement.create({
+      element = await this.prisma.$transaction(async (tx) => {
+        const created = await tx.boardElement.create({
           data: {
             id: dto.id,
             boardId,
@@ -129,22 +135,31 @@ export class ElementsService {
           data: {
             boardId,
             actorId: dto.participantId,
-            elementId: element.id,
+            elementId: created.id,
+
             type: 'CREATE',
             title: `Add ${this.getElementName(dto.type)}`,
+
             beforeData: Prisma.DbNull,
             afterData: dto.data as Prisma.InputJsonValue,
+
             beforeDeleted: true,
             afterDeleted: false,
+
             beforeRevision: 0,
-            afterRevision: element.revision,
+            afterRevision: created.revision,
           },
         });
 
-        return element;
+        return created;
       });
     } catch (error) {
-      if (error instanceof Error && 'code' in error && error.code === 'P2002') {
+      if (
+        typeof error === 'object' &&
+        error !== null &&
+        'code' in error &&
+        error.code === 'P2002'
+      ) {
         throw new ConflictException(
           'A drawing object with this ID already exists. Use a new UUID.',
         );
@@ -152,13 +167,22 @@ export class ElementsService {
 
       throw error;
     }
+
+    // Notify collaborators only after the transaction commits.
+    this.realtime.broadcastBoardChanged(
+      boardId,
+      dto.participantId,
+      'element:created',
+    );
+
+    return element;
   }
 
-  // Update an element and record its before/after state.
+  // Update an existing drawing object.
   async update(boardId: string, elementId: string, dto: UpdateElementDto) {
     await this.ensureMembership(boardId, dto.participantId);
 
-    return this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.$transaction(async (tx) => {
       const current = await tx.boardElement.findFirst({
         where: {
           id: elementId,
@@ -199,15 +223,11 @@ export class ElementsService {
         );
       }
 
-      const updated = await tx.boardElement.findUniqueOrThrow({
-        where: {
-          id: elementId,
-        },
+      const saved = await tx.boardElement.findUniqueOrThrow({
+        where: { id: elementId },
       });
 
       await this.clearRedoStack(tx, boardId, dto.participantId);
-
-      const beforeData = current.data as Record<string, unknown>;
 
       await tx.boardAction.create({
         data: {
@@ -216,7 +236,11 @@ export class ElementsService {
           elementId,
 
           type: 'UPDATE',
-          title: this.getUpdateTitle(current.type, beforeData, dto.data),
+          title: this.getUpdateTitle(
+            current.type,
+            current.data as Record<string, unknown>,
+            dto.data,
+          ),
 
           beforeData: current.data as Prisma.InputJsonValue,
           afterData: dto.data as Prisma.InputJsonValue,
@@ -225,15 +249,23 @@ export class ElementsService {
           afterDeleted: false,
 
           beforeRevision: current.revision,
-          afterRevision: updated.revision,
+          afterRevision: saved.revision,
         },
       });
 
-      return updated;
+      return saved;
     });
+
+    this.realtime.broadcastBoardChanged(
+      boardId,
+      dto.participantId,
+      'element:updated',
+    );
+
+    return updated;
   }
 
-  // Soft-delete an element and record its DELETE action.
+  // Soft-delete an object so it can be restored by Undo.
   async remove(
     boardId: string,
     elementId: string,
@@ -242,7 +274,7 @@ export class ElementsService {
   ) {
     await this.ensureMembership(boardId, participantId);
 
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       const current = await tx.boardElement.findFirst({
         where: {
           id: elementId,
@@ -262,7 +294,7 @@ export class ElementsService {
         });
       }
 
-      const result = await tx.boardElement.updateMany({
+      const deleted = await tx.boardElement.updateMany({
         where: {
           id: elementId,
           boardId,
@@ -277,16 +309,14 @@ export class ElementsService {
         },
       });
 
-      if (result.count === 0) {
+      if (deleted.count === 0) {
         throw new ConflictException(
           'This object was modified by another participant.',
         );
       }
 
       const updated = await tx.boardElement.findUniqueOrThrow({
-        where: {
-          id: elementId,
-        },
+        where: { id: elementId },
       });
 
       await this.clearRedoStack(tx, boardId, participantId);
@@ -317,5 +347,13 @@ export class ElementsService {
         revision: updated.revision,
       };
     });
+
+    this.realtime.broadcastBoardChanged(
+      boardId,
+      participantId,
+      'element:deleted',
+    );
+
+    return result;
   }
 }
