@@ -158,6 +158,12 @@ export default function BoardCanvas({
         pointer: Point;
         position: Point;
     } | null>(null);
+    const touchGesture = useRef<{
+        startDistance: number;
+        startZoom: number;
+        startPosition: Point;
+        startCenter: Point;
+    } | null>(null);
     const historyActionInProgress = useRef(false);
 
     const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -1027,7 +1033,7 @@ export default function BoardCanvas({
     return (
         <div
             ref={containerRef}
-            className={`relative h-full w-full overflow-hidden bg-[#f8fafc] ${isPanning ? "cursor-grabbing" : ctrlPressed ? "cursor-grab" : ""
+            className={`relative h-full w-full touch-none overflow-hidden bg-[#f8fafc] ${isPanning ? "cursor-grabbing" : ctrlPressed ? "cursor-grab" : ""
                 }`}
         >
             {/* Drawing stage */}
@@ -1133,34 +1139,154 @@ export default function BoardCanvas({
                         }}
                         onTouchStart={(event) => {
                             const stage = event.target.getStage();
+                            if (!stage) return;
 
-                            if (!stage || event.target !== stage) return;
+                            const nativeEvent = event.evt;
+                            if (nativeEvent.cancelable) nativeEvent.preventDefault();
 
-                            const point = getCanvasPoint(stage);
+                            const touches = nativeEvent.touches;
+                            const bounds = stage.container().getBoundingClientRect();
 
-                            if (!point) return;
+                            // Two fingers always control the camera, regardless of
+                            // the active drawing tool or whether a shape is underneath.
+                            if (touches.length >= 2) {
+                                const first = touches[0];
+                                const second = touches[1];
+                                const firstPoint = {
+                                    x: first.clientX - bounds.left,
+                                    y: first.clientY - bounds.top,
+                                };
+                                const secondPoint = {
+                                    x: second.clientX - bounds.left,
+                                    y: second.clientY - bounds.top,
+                                };
+                                const center = {
+                                    x: (firstPoint.x + secondPoint.x) / 2,
+                                    y: (firstPoint.y + secondPoint.y) / 2,
+                                };
 
-                            if (
-                                tool === "select" ||
-                                tool === "eraser" ||
-                                tool === "text"
-                            ) {
+                                // If a second finger is added while drawing, finish
+                                // the current stroke before switching to camera mode.
+                                if (drawingId) finishDrawing();
+                                panStart.current = null;
+                                touchGesture.current = {
+                                    startDistance: Math.max(1, Math.hypot(
+                                        secondPoint.x - firstPoint.x,
+                                        secondPoint.y - firstPoint.y,
+                                    )),
+                                    startZoom: zoom,
+                                    startPosition: { ...position },
+                                    startCenter: center,
+                                };
+                                setIsPanning(true);
                                 return;
                             }
 
-                            startDrawing(point);
+                            // A single finger pans on empty canvas in Select mode.
+                            // In drawing tools, a single finger keeps drawing normally.
+                            if (event.target !== stage) return;
+                            const pointer = stage.getPointerPosition();
+                            if (!pointer) return;
+
+                            if (tool === "select") {
+                                panStart.current = {
+                                    pointer: { x: pointer.x, y: pointer.y },
+                                    position: { ...position },
+                                };
+                                setIsPanning(true);
+                                return;
+                            }
+
+                            if (tool === "eraser" || tool === "text") return;
+                            const point = getCanvasPoint(stage);
+                            if (point) startDrawing(point);
                         }}
                         onTouchMove={(event) => {
-                            if (!drawingId) return;
-
                             const stage = event.target.getStage();
                             if (!stage) return;
 
-                            const point = getCanvasPoint(stage);
+                            const nativeEvent = event.evt;
+                            if (nativeEvent.cancelable) nativeEvent.preventDefault();
+                            const touches = nativeEvent.touches;
 
+                            // Pinch to zoom and two-finger pan work together.
+                            if (touchGesture.current && touches.length >= 2) {
+                                const bounds = stage.container().getBoundingClientRect();
+                                const first = touches[0];
+                                const second = touches[1];
+                                const firstPoint = {
+                                    x: first.clientX - bounds.left,
+                                    y: first.clientY - bounds.top,
+                                };
+                                const secondPoint = {
+                                    x: second.clientX - bounds.left,
+                                    y: second.clientY - bounds.top,
+                                };
+                                const center = {
+                                    x: (firstPoint.x + secondPoint.x) / 2,
+                                    y: (firstPoint.y + secondPoint.y) / 2,
+                                };
+                                const distance = Math.max(1, Math.hypot(
+                                    secondPoint.x - firstPoint.x,
+                                    secondPoint.y - firstPoint.y,
+                                ));
+                                const gesture = touchGesture.current;
+                                const nextZoom = Math.min(2.5, Math.max(0.4,
+                                    gesture.startZoom * distance / gesture.startDistance,
+                                ));
+
+                                // Keep the canvas point under the original pinch
+                                // center anchored while the center itself moves.
+                                const worldPoint = {
+                                    x: (gesture.startCenter.x - gesture.startPosition.x) / gesture.startZoom,
+                                    y: (gesture.startCenter.y - gesture.startPosition.y) / gesture.startZoom,
+                                };
+                                setZoom(nextZoom);
+                                setPosition({
+                                    x: center.x - worldPoint.x * nextZoom,
+                                    y: center.y - worldPoint.y * nextZoom,
+                                });
+                                return;
+                            }
+
+                            // Once a multi-touch gesture has started, don't let the
+                            // remaining finger accidentally draw or move an object.
+                            if (touchGesture.current) return;
+
+                            if (panStart.current) {
+                                const pointer = stage.getPointerPosition();
+                                if (!pointer) return;
+                                setPosition({
+                                    x: panStart.current.position.x + pointer.x - panStart.current.pointer.x,
+                                    y: panStart.current.position.y + pointer.y - panStart.current.pointer.y,
+                                });
+                                return;
+                            }
+
+                            if (!drawingId) return;
+                            const point = getCanvasPoint(stage);
                             if (point) continueDrawing(point);
                         }}
-                        onTouchEnd={finishDrawing}
+                        onTouchEnd={(event) => {
+                            const remainingTouches = event.evt.touches.length;
+
+                            if (touchGesture.current) {
+                                if (remainingTouches < 2) {
+                                    touchGesture.current = null;
+                                    panStart.current = null;
+                                    setIsPanning(false);
+                                }
+                                return;
+                            }
+
+                            if (panStart.current) {
+                                panStart.current = null;
+                                setIsPanning(false);
+                                return;
+                            }
+
+                            if (remainingTouches === 0) finishDrawing();
+                        }}
                     >
                         {/* Grid */}
                         <Layer listening={false}>
